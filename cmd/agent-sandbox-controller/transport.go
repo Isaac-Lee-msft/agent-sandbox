@@ -17,8 +17,10 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -65,10 +67,33 @@ func configureAPIConnections(cfg *rest.Config, connections int) error {
 // connections. A nil baseDial uses a per-shard net.Dialer identical to
 // client-go's default (30s timeout, 30s keep-alive).
 func configureAPIConnectionsWithDialer(cfg *rest.Config, connections int, baseDial dialFunc) error {
+	return configureAPIConnectionsWithOptions(cfg, connections, apiConnectionOptions{dial: baseDial})
+}
+
+// apiConnectionOptions are the opt-in settings of
+// configureAPIConnectionsWithOptions.
+type apiConnectionOptions struct {
+	// maxConcurrentStreams, when > 0, caps the requests in flight on each
+	// shard's connection (--api-max-concurrent-streams); a request that
+	// finds its shard at the cap waits for a free slot. See
+	// streamLimitedRoundTripper. With connections == 1 the client gets one
+	// dedicated, capped connection.
+	maxConcurrentStreams int
+	// dial replaces the per-shard base dialer; nil uses client-go's default.
+	dial dialFunc
+}
+
+// configureAPIConnectionsWithOptions is configureAPIConnectionsWithDialer
+// with the opt-in settings of apiConnectionOptions.
+func configureAPIConnectionsWithOptions(cfg *rest.Config, connections int, opts apiConnectionOptions) error {
+	baseDial := opts.dial
 	if connections < 1 {
 		return fmt.Errorf("api-connections must be >= 1, got %d", connections)
 	}
-	if connections == 1 {
+	if opts.maxConcurrentStreams < 0 {
+		return fmt.Errorf("api-max-concurrent-streams must be >= 0, got %d", opts.maxConcurrentStreams)
+	}
+	if connections == 1 && opts.maxConcurrentStreams == 0 {
 		// Default: preserve current behavior exactly; do not touch cfg.
 		return nil
 	}
@@ -102,6 +127,9 @@ func configureAPIConnectionsWithDialer(cfg *rest.Config, connections int, baseDi
 		rt, err := rest.TransportFor(shardCfg)
 		if err != nil {
 			return fmt.Errorf("building API connection shard %d/%d: %w", i+1, connections, err)
+		}
+		if opts.maxConcurrentStreams > 0 {
+			rt = newStreamLimitedRoundTripper(rt, opts.maxConcurrentStreams)
 		}
 		shards = append(shards, rt)
 	}
@@ -151,6 +179,76 @@ func newIsolatedHTTPClientWithDialer(cfg *rest.Config, baseDial dialFunc) (*http
 	}
 	isoCfg.Dial = dial
 	return rest.HTTPClientFor(isoCfg)
+}
+
+// streamLimitedRoundTripper lets at most cap(slots) requests be in flight on
+// one shard's transport at once, counting a request until its response body
+// has been read to the end or closed, as its HTTP/2 stream lasts. A request
+// that finds every slot taken waits for one, or for its context.
+//
+// Why: when all of a server's connections are at its
+// SETTINGS_MAX_CONCURRENT_STREAMS, Go's HTTP/2 client dials another TCP
+// connection, so under a burst each --api-connections shard grows into many
+// short-lived connections: a TCP and TLS handshake each and, on a node behind
+// SNAT, a SNAT port each. Capping the shard at the server's limit keeps it on
+// its one connection. Go's own switch for this,
+// http2.Transport.StrictMaxConcurrentStreams (net/http's
+// HTTP2Config.StrictMaxConcurrentRequests), is not used: up to at least
+// Go 1.27.3 and golang.org/x/net v0.61.0 requests reserved on a connection
+// count against its limit while they wait, so once as many requests wait as
+// the limit allows, none is ever sent again (golang/go#70809).
+type streamLimitedRoundTripper struct {
+	rt    http.RoundTripper
+	slots chan struct{}
+}
+
+func newStreamLimitedRoundTripper(rt http.RoundTripper, maxConcurrentStreams int) *streamLimitedRoundTripper {
+	return &streamLimitedRoundTripper{rt: rt, slots: make(chan struct{}, maxConcurrentStreams)}
+}
+
+func (s *streamLimitedRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	select {
+	case s.slots <- struct{}{}:
+	case <-req.Context().Done():
+		// A RoundTripper must close the request body, even on errors.
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		return nil, req.Context().Err()
+	}
+	release := func() { <-s.slots }
+	resp, err := s.rt.RoundTrip(req)
+	if err != nil || resp.Body == nil || resp.Body == http.NoBody || resp.StatusCode == http.StatusSwitchingProtocols {
+		release()
+		return resp, err
+	}
+	resp.Body = &slotReleasingBody{ReadCloser: resp.Body, release: release}
+	return resp, nil
+}
+
+// WrappedRoundTripper lets CloseIdleConnections reach the shard's transport.
+func (s *streamLimitedRoundTripper) WrappedRoundTripper() http.RoundTripper { return s.rt }
+
+// slotReleasingBody frees its request's slot once, when the body ends (EOF or
+// a read error) or is closed, whichever comes first.
+type slotReleasingBody struct {
+	io.ReadCloser
+	once    sync.Once
+	release func()
+}
+
+func (b *slotReleasingBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil {
+		b.once.Do(b.release)
+	}
+	return n, err
+}
+
+func (b *slotReleasingBody) Close() error {
+	err := b.ReadCloser.Close()
+	b.once.Do(b.release)
+	return err
 }
 
 // shardedRoundTripper distributes requests round-robin over a fixed set of

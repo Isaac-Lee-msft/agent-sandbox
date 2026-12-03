@@ -17,14 +17,18 @@ package main
 import (
 	"context"
 	"encoding/pem"
+	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"k8s.io/client-go/rest"
 )
@@ -235,5 +239,325 @@ func TestIsolatedWatchClientUsesOwnConnection(t *testing.T) {
 	}
 	if watchConns != 1 {
 		t.Errorf("expected exactly 1 connection exclusive to the watch client, got %d", watchConns)
+	}
+}
+
+func TestConfigureAPIConnectionsRejectsNegativeMaxConcurrentStreams(t *testing.T) {
+	cfg := &rest.Config{Host: "https://example.invalid"}
+	if err := configureAPIConnectionsWithOptions(cfg, 2, apiConnectionOptions{maxConcurrentStreams: -1}); err == nil {
+		t.Error("expected error for a negative stream cap")
+	}
+}
+
+func TestMaxConcurrentStreamsWithOneConnection(t *testing.T) {
+	cfg := &rest.Config{Host: "https://example.invalid"}
+	if err := configureAPIConnectionsWithOptions(cfg, 1, apiConnectionOptions{maxConcurrentStreams: 100}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.WrapTransport == nil {
+		t.Error("a stream cap with one connection must install a dedicated, capped connection")
+	}
+}
+
+// streamLimitedServer is an HTTP/2 TLS test server that advertises
+// SETTINGS_MAX_CONCURRENT_STREAMS=maxStreams, holds every /hold request open
+// until releaseAll, and records the requests in flight and the client
+// connections (RemoteAddr) that carried them.
+type streamLimitedServer struct {
+	srv     *httptest.Server
+	release chan struct{}
+	once    sync.Once
+
+	mu          sync.Mutex
+	inFlight    int
+	maxInFlight int
+	reqsPerConn map[string]int
+}
+
+func newStreamLimitedServer(t *testing.T, maxStreams int) *streamLimitedServer {
+	t.Helper()
+	s := &streamLimitedServer{release: make(chan struct{}), reqsPerConn: map[string]int{}}
+	s.srv = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hold := r.URL.Path == "/hold"
+		s.mu.Lock()
+		s.reqsPerConn[r.RemoteAddr]++
+		if hold {
+			s.inFlight++
+			s.maxInFlight = max(s.maxInFlight, s.inFlight)
+		}
+		s.mu.Unlock()
+		if hold {
+			select {
+			case <-s.release:
+			case <-r.Context().Done():
+			}
+			s.mu.Lock()
+			s.inFlight--
+			s.mu.Unlock()
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	s.srv.EnableHTTP2 = true
+	s.srv.Config.HTTP2 = &http.HTTP2Config{MaxConcurrentStreams: maxStreams}
+	s.srv.StartTLS()
+	t.Cleanup(func() {
+		s.releaseAll()
+		s.srv.Close()
+	})
+	return s
+}
+
+func (s *streamLimitedServer) restConfig() *rest.Config {
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: s.srv.Certificate().Raw})
+	return &rest.Config{Host: s.srv.URL, TLSClientConfig: rest.TLSClientConfig{CAData: caPEM}}
+}
+
+func (s *streamLimitedServer) releaseAll() { s.once.Do(func() { close(s.release) }) }
+
+func (s *streamLimitedServer) state() (inFlight, maxInFlight, conns int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.inFlight, s.maxInFlight, len(s.reqsPerConn)
+}
+
+// saturation is what connectionsUnderSaturation measured.
+type saturation struct {
+	dials       int64 // TCP dials, warm-up included
+	conns       int   // client connections the server saw
+	maxInFlight int   // most requests the server held at once
+}
+
+// connectionsUnderSaturation shards a client over `shards` connections with
+// the given stream cap (0: none), dials each with a warm-up request, then
+// sends `requests` concurrent requests that the server holds open, more than
+// shards x streams. It measures while the server holds as many requests as the
+// client lets through (all of them without a cap, shards x cap with one), and
+// checks that every request completes once released.
+func connectionsUnderSaturation(t *testing.T, shards, streams, requests, streamCap int) saturation {
+	t.Helper()
+	server := newStreamLimitedServer(t, streams)
+	cfg := server.restConfig()
+	var dialed atomic.Int64
+	opts := apiConnectionOptions{maxConcurrentStreams: streamCap, dial: countingDialer(&dialed)}
+	if err := configureAPIConnectionsWithOptions(cfg, shards, opts); err != nil {
+		t.Fatalf("configureAPIConnectionsWithOptions: %v", err)
+	}
+	client, err := rest.HTTPClientFor(cfg)
+	if err != nil {
+		t.Fatalf("rest.HTTPClientFor: %v", err)
+	}
+
+	// Warm-up: one request per shard dials its connection and receives the
+	// server's SETTINGS, as a running controller's connections have.
+	for i := range shards {
+		resp, err := client.Get(server.srv.URL + "/warm")
+		if err != nil {
+			t.Fatalf("warm-up request %d: %v", i, err)
+		}
+		_ = resp.Body.Close()
+		if resp.ProtoMajor != 2 {
+			t.Fatalf("warm-up request %d: expected HTTP/2, got %s", i, resp.Proto)
+		}
+	}
+	if got := dialed.Load(); got != int64(shards) {
+		t.Fatalf("after warm-up: expected %d dials, got %d", shards, got)
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, requests)
+	for range requests {
+		wg.Go(func() {
+			resp, err := client.Get(server.srv.URL + "/hold")
+			if err != nil {
+				errs <- err
+				return
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+		})
+	}
+
+	want := requests
+	if streamCap > 0 {
+		want = min(requests, shards*streamCap)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		inFlight, _, _ := server.state()
+		if inFlight >= want {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the server holds %d requests after 10 s, expected %d", inFlight, want)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	// Leave time for any further dial while the client is saturated.
+	time.Sleep(300 * time.Millisecond)
+	var got saturation
+	got.dials = dialed.Load()
+	_, got.maxInFlight, got.conns = server.state()
+
+	server.releaseAll()
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatalf("requests still waiting 30 s after the server released them")
+	}
+	close(errs)
+	for err := range errs {
+		t.Errorf("request failed: %v", err)
+	}
+	return got
+}
+
+// TestMaxConcurrentStreamsBoundsConnections shows why
+// --api-max-concurrent-streams exists. By default, when a shard's connection
+// is at the server's stream limit, Go's HTTP/2 client dials another TCP
+// connection, so --api-connections=N does not bound the connections under
+// load. With the cap at the server's limit, requests wait on their shard and
+// the client keeps exactly N connections.
+func TestMaxConcurrentStreamsBoundsConnections(t *testing.T) {
+	for _, tc := range []struct{ shards, streams, requests int }{
+		{shards: 2, streams: 2, requests: 12},
+		{shards: 4, streams: 10, requests: 200},
+		{shards: 8, streams: 100, requests: 2000},
+	} {
+		name := fmt.Sprintf("%d connections, server limit %d streams, %d requests", tc.shards, tc.streams, tc.requests)
+		t.Run(name, func(t *testing.T) {
+			got := connectionsUnderSaturation(t, tc.shards, tc.streams, tc.requests, 0)
+			t.Logf("uncapped: %d TCP dials, %d connections at the server, at most %d requests in flight",
+				got.dials, got.conns, got.maxInFlight)
+			if got.dials <= int64(tc.shards) || got.conns <= tc.shards {
+				t.Errorf("uncapped: expected more than %d connections under saturation (Go's HTTP/2 client dials past the stream limit), got %d dials and %d connections",
+					tc.shards, got.dials, got.conns)
+			}
+			if got.maxInFlight != tc.requests {
+				t.Errorf("uncapped: expected all %d requests in flight at once, got at most %d", tc.requests, got.maxInFlight)
+			}
+
+			got = connectionsUnderSaturation(t, tc.shards, tc.streams, tc.requests, tc.streams)
+			t.Logf("capped at %d: %d TCP dials, %d connections at the server, at most %d requests in flight",
+				tc.streams, got.dials, got.conns, got.maxInFlight)
+			if got.dials != int64(tc.shards) || got.conns != tc.shards {
+				t.Errorf("capped: expected exactly %d connections, got %d dials and %d connections", tc.shards, got.dials, got.conns)
+			}
+			if got.maxInFlight != tc.shards*tc.streams {
+				t.Errorf("capped: expected at most %d requests in flight (connections x cap), got %d", tc.shards*tc.streams, got.maxInFlight)
+			}
+		})
+	}
+}
+
+// stubRoundTripper answers every request with the response the test sets,
+// and counts the requests that reached it.
+type stubRoundTripper struct {
+	reached atomic.Int64
+	respond func(*http.Request) (*http.Response, error)
+}
+
+func (s *stubRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	s.reached.Add(1)
+	return s.respond(req)
+}
+
+type closeRecorder struct {
+	io.Reader
+	closed atomic.Bool
+}
+
+func (c *closeRecorder) Close() error {
+	c.closed.Store(true)
+	return nil
+}
+
+func TestStreamLimitedRoundTripperReleasesSlots(t *testing.T) {
+	body := func(text string) io.ReadCloser { return io.NopCloser(strings.NewReader(text)) }
+	stub := &stubRoundTripper{respond: func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Body: body("ok")}, nil
+	}}
+	limited := newStreamLimitedRoundTripper(stub, 1)
+	newRequest := func(ctx context.Context) *http.Request {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://example.invalid/", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return req
+	}
+	held := func() int { return len(limited.slots) }
+
+	// Closing the body frees the slot.
+	resp, err := limited.RoundTrip(newRequest(context.Background()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if held() != 1 {
+		t.Fatalf("expected the open response to hold its slot, %d held", held())
+	}
+	_ = resp.Body.Close()
+	_ = resp.Body.Close()
+	if held() != 0 {
+		t.Fatalf("expected Close to free the slot once, %d held", held())
+	}
+
+	// Reading to EOF frees it too, without a Close.
+	resp, err = limited.RoundTrip(newRequest(context.Background()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadAll(resp.Body); err != nil {
+		t.Fatal(err)
+	}
+	if held() != 0 {
+		t.Fatalf("expected EOF to free the slot, %d held", held())
+	}
+
+	// A transport error frees it, and so does a response without a body.
+	stub.respond = func(*http.Request) (*http.Response, error) { return nil, errors.New("refused") }
+	if _, err := limited.RoundTrip(newRequest(context.Background())); err == nil {
+		t.Fatal("expected the transport's error")
+	}
+	stub.respond = func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusNoContent, Body: http.NoBody}, nil
+	}
+	if _, err := limited.RoundTrip(newRequest(context.Background())); err != nil {
+		t.Fatal(err)
+	}
+	if held() != 0 {
+		t.Fatalf("expected errors and empty bodies to free the slot, %d held", held())
+	}
+
+	// With the only slot taken, a request waits, and gives up with its
+	// context without reaching the transport, closing its body.
+	stub.respond = func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Body: body("held")}, nil
+	}
+	first, err := limited.RoundTrip(newRequest(context.Background()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reached := stub.reached.Load()
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	waiting := newRequest(ctx)
+	reqBody := &closeRecorder{Reader: strings.NewReader("payload")}
+	waiting.Body = reqBody
+	if _, err := limited.RoundTrip(waiting); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected the waiting request to end with its context, got %v", err)
+	}
+	if stub.reached.Load() != reached {
+		t.Error("a request that never got a slot must not reach the transport")
+	}
+	if !reqBody.closed.Load() {
+		t.Error("a request that gives up must still have its body closed")
+	}
+	_ = first.Body.Close()
+	if held() != 0 {
+		t.Fatalf("expected no slot held at the end, %d held", held())
 	}
 }

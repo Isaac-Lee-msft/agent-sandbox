@@ -76,6 +76,7 @@ func main() {
 	var kubeAPIBurst int
 	var apiConnections int
 	var separateWatchConnection bool
+	var apiMaxConcurrentStreams int
 	var sandboxConcurrentWorkers int
 	var sandboxClaimConcurrentWorkers int
 	var sandboxWarmPoolConcurrentWorkers int
@@ -141,6 +142,14 @@ func main() {
 			"bursts of request traffic on a shared connection (HTTP/2 stream prioritization does not help in practice). "+
 			"The per-connection cap on concurrent request streams is addressed separately by --api-connections. "+
 			"Default false preserves the existing shared-connection behavior.")
+	flag.IntVar(&apiMaxConcurrentStreams, "api-max-concurrent-streams", 0,
+		"Cap on concurrent requests per --api-connections connection, enforced in the controller: a request that finds its connection at the cap "+
+			"waits for a free stream instead of reaching Go's HTTP/2 client, which dials an additional TCP connection whenever all connections to a server "+
+			"are at its stream limit, so that under bursts each connection does not grow into many short-lived ones (a TCP and TLS handshake each and, "+
+			"on nodes behind SNAT, a SNAT port each). Set it to the per-connection stream limit the API server or its proxy advertises "+
+			"(SETTINGS_MAX_CONCURRENT_STREAMS) to keep the controller on exactly --api-connections request connections; with --api-connections=1 "+
+			"it gets one dedicated, capped connection. Use with --separate-watch-connection so that long-lived watches do not hold request slots. "+
+			"0 (default) leaves requests uncapped, the existing behavior.")
 	flag.IntVar(&sandboxConcurrentWorkers, "sandbox-concurrent-workers", 100, "Max concurrent reconciles for the Sandbox controller")
 	flag.IntVar(&sandboxClaimConcurrentWorkers, "sandbox-claim-concurrent-workers", 50, "Max concurrent reconciles for the SandboxClaim controller")
 	flag.IntVar(&sandboxWarmPoolConcurrentWorkers, "sandbox-warm-pool-concurrent-workers", 1, "Max concurrent reconciles for the SandboxWarmPool controller")
@@ -301,6 +310,10 @@ func main() {
 		setupLog.Error(nil, "api-connections must be greater than or equal to 1")
 		os.Exit(1)
 	}
+	if apiMaxConcurrentStreams < 0 {
+		setupLog.Error(nil, "api-max-concurrent-streams must be greater than or equal to 0")
+		os.Exit(1)
+	}
 	// Warning if the total number of workers exceeds the kube API burst limit
 	if kubeAPIQPS > 0 && totalWorkers > kubeAPIBurst {
 		setupLog.Info("Warning: Total concurrent workers exceeds the kube API burst limit. Workers may experience client-side throttling.",
@@ -456,13 +469,18 @@ func main() {
 		}
 		setupLog.Info("informer cache list/watch traffic separated onto a dedicated HTTP/2 connection (--separate-watch-connection)")
 	}
-	if err := configureAPIConnections(restConfig, apiConnections); err != nil {
+	if err := configureAPIConnectionsWithOptions(restConfig, apiConnections,
+		apiConnectionOptions{maxConcurrentStreams: apiMaxConcurrentStreams}); err != nil {
 		setupLog.Error(err, "unable to configure API connections")
 		os.Exit(1)
 	}
 	if apiConnections > 1 {
 		setupLog.Info("API transport sharding enabled: non-watch API traffic distributed round-robin across independent HTTP/2 connections",
 			"connections", apiConnections)
+	}
+	if apiMaxConcurrentStreams > 0 {
+		setupLog.Info("API connections capped: requests beyond the cap wait for a free stream instead of dialing more connections (--api-max-concurrent-streams)",
+			"connections", apiConnections, "maxConcurrentStreams", apiMaxConcurrentStreams)
 	}
 
 	mgrOpts := buildManagerOptions(scheme, metricsOpts, probeAddr, enableLeaderElection, leaderElectionNamespace)
